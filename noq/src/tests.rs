@@ -89,6 +89,31 @@ fn handshake_timeout() {
     assert!(dt > IDLE_TIMEOUT && dt < 2 * IDLE_TIMEOUT);
 }
 
+#[tokio::test(start_paused = true)]
+async fn cancelled_handshakes_do_not_hold_the_endpoint_open() {
+    let endpoint = endpoint();
+    // Keep the destination bound but never send a handshake response.
+    let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = sink.local_addr().unwrap();
+    let dropped = endpoint.connect(addr, "localhost").unwrap();
+    let pending = endpoint.connect(addr, "localhost").unwrap();
+    tokio::task::yield_now().await;
+    drop(dropped);
+    endpoint.close(0u32.into(), &[]);
+    endpoint.close(0u32.into(), &[]);
+
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_millis(100), async {
+        assert!(matches!(pending.await, Err(ConnectionError::LocallyClosed)));
+        endpoint.wait_all_draining().await;
+        assert_eq!(tokio::time::Instant::now(), start);
+        endpoint.wait_idle().await;
+    })
+    .await
+    .expect("cancelled handshakes must drain without a probe timeout");
+    assert!(start.elapsed() < Duration::from_millis(100));
+}
+
 #[tokio::test]
 async fn close_endpoint() {
     let _guard = subscribe();

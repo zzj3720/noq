@@ -1455,6 +1455,108 @@ fn stale_coalesced_datagram_after_path_discard_is_ignored() {
 }
 
 #[test]
+fn cancelled_client_without_a_reply_drains_once() {
+    let mut pair = Pair::default();
+    let ch = pair.begin_connect(client_config());
+    pair.drive_client();
+    let now = pair.time;
+    let conn = pair.client_conn_mut(ch);
+    assert!(conn.is_handshaking());
+    conn.close(now, VarInt(1), Bytes::new());
+    conn.close(now, VarInt(2), Bytes::new());
+    assert!(conn.poll_endpoint_events().unwrap().is_draining());
+    let fallback = conn.poll_timeout().unwrap();
+    assert!(fallback > now && fallback - now < Duration::from_millis(100));
+    let mut buf = Vec::with_capacity(DEFAULT_MTU);
+    // The Initial used the available pacing budget.
+    assert!(
+        conn.poll_transmit(now, NonZeroUsize::MIN, &mut buf)
+            .is_none()
+    );
+    let resume = conn.poll_timeout().unwrap();
+    assert!(now < resume && resume < fallback);
+    conn.handle_timeout(resume);
+    assert!(!conn.is_drained());
+    assert!(
+        conn.poll_transmit(resume, NonZeroUsize::MIN, &mut buf)
+            .is_some()
+    );
+    assert_eq!(conn.stats().frame_tx.connection_close, 1);
+    buf.clear();
+    assert!(
+        conn.poll_transmit(resume, NonZeroUsize::MIN, &mut buf)
+            .is_none()
+    );
+    conn.close(resume, VarInt(3), Bytes::new());
+    assert!(conn.poll_timeout().is_none());
+    assert!(conn.is_drained());
+    assert!(conn.poll_endpoint_events().unwrap().is_drained());
+    assert!(conn.poll_endpoint_events().is_none());
+    assert!(conn.poll().is_none());
+}
+
+#[test]
+fn cancelled_client_retires_even_if_the_socket_stalls() {
+    let mut pair = Pair::default();
+    let ch = pair.begin_connect(client_config());
+    let now = pair.time;
+    let conn = pair.client_conn_mut(ch);
+    conn.close(now, VarInt(1), Bytes::new());
+    assert!(conn.poll_endpoint_events().unwrap().is_draining());
+    let deadline = conn.poll_timeout().unwrap();
+    assert!(deadline - now < Duration::from_millis(100));
+    conn.handle_timeout(deadline);
+    assert!(conn.is_drained());
+    assert!(conn.poll_endpoint_events().unwrap().is_drained());
+    assert!(conn.poll_endpoint_events().is_none());
+}
+
+#[test]
+fn client_close_after_server_initial_waits_for_peer() {
+    let mut pair = Pair::default();
+    let ch = pair.begin_connect(client_config());
+    pair.drive_client();
+    pair.drive_server();
+    let now = pair.time;
+    pair.client.drive_incoming(now);
+    // Deliver just the Initial, withholding any coalesced Handshake packets.
+    let mut event = pair
+        .client
+        .conn_events
+        .remove(&ch)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let ConnectionEventInner::Datagram(ref mut datagram) = event.0 else {
+        panic!("expected the server Initial");
+    };
+    datagram.remaining = None;
+    let conn = pair.client_conn_mut(ch);
+    conn.handle_event(event);
+    assert!(conn.is_handshaking());
+    assert!(conn.has_space_keys(crate::packet::SpaceId::Handshake));
+    conn.close(now, VarInt(1), Bytes::new());
+    assert!(conn.is_closed());
+    let deadline = conn.poll_timeout().unwrap();
+    assert!(deadline > now);
+    let mut buf = Vec::with_capacity(DEFAULT_MTU);
+    assert!(
+        conn.poll_transmit(now, NonZeroUsize::MIN, &mut buf)
+            .is_some()
+    );
+    assert!(conn.stats().frame_tx.connection_close > 0);
+    conn.handle_timeout(deadline - Duration::from_nanos(1));
+    assert!(!conn.is_drained());
+    while let Some(event) = conn.poll_endpoint_events() {
+        assert!(!event.is_draining() && !event.is_drained());
+    }
+    conn.handle_timeout(deadline);
+    assert!(conn.poll_endpoint_events().unwrap().is_draining());
+    assert!(conn.poll_endpoint_events().unwrap().is_drained());
+}
+
+#[test]
 fn instant_close_1() {
     let _guard = subscribe();
     let mut pair = Pair::default();
@@ -1525,6 +1627,15 @@ fn instant_server_close() {
         .get_mut(&server_ch)
         .unwrap()
         .close(pair.time, VarInt(42), Bytes::new());
+    pair.drive_server();
+    assert!(!pair.server.draining_connections.contains(&server_ch));
+    assert!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .frame_tx
+            .connection_close
+            > 0
+    );
     pair.drive();
     assert_matches!(
         pair.client_conn_mut(server_ch).poll(),
@@ -4937,6 +5048,9 @@ fn timely_graceful_close() {
     let client_draining_delay = now.saturating_duration_since(start);
     info!(?client_draining_delay);
     assert_eq!(client_draining_delay, ONE_WAY_LATENCY * 2);
+    pair.drive();
+    assert!(pair.is_drained(Client));
+    assert!(pair.is_drained(Server));
 }
 
 /// Server sends correct tail-loss probes for a lost Initial.
