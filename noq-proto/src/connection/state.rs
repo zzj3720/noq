@@ -156,7 +156,7 @@ impl State {
         events.extend([EndpointEventInner::Draining]);
     }
 
-    pub(super) fn is_local_close(&self) -> bool {
+    fn is_local_close(&self) -> bool {
         match self.inner {
             InnerState::Handshake(_) => false,
             InnerState::Established => false,

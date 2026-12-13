@@ -216,6 +216,8 @@ pub struct Connection {
     // Queued non-retransmittable 1-RTT data
     /// Per-space flags indicating whether a CONNECTION_CLOSE frame still needs to be sent
     connection_close_pending: [bool; 3],
+    /// Only set on application cancellation before the client authenticated any packet.
+    draining_unanswered_handshake: bool,
 
     //
     // ACK frequency
@@ -394,6 +396,7 @@ impl Connection {
             timers: TimerTable::default(),
             authentication_failures: 0,
             connection_close_pending: [false; 3],
+            draining_unanswered_handshake: false,
 
             ack_frequency: AckFrequencyState::new(get_max_ack_delay(
                 &TransportParameters::default(),
@@ -1096,7 +1099,7 @@ impl Connection {
                 if !self.has_pending_connection_close() {
                     // The driver polls again after sending the last buffered datagram.
                     // Retiring earlier could discard it if the socket was not writable.
-                    if self.draining_unanswered_handshake() {
+                    if self.draining_unanswered_handshake {
                         self.timers.reset();
                         self.state.move_to_drained(None, &mut self.endpoint_events);
                     }
@@ -1753,7 +1756,7 @@ impl Connection {
                         }
                         // A cancelled client can already be draining when it sends its
                         // Initial close. Keep the application error used in Closed.
-                        StateType::Draining if self.draining_unanswered_handshake() => {
+                        StateType::Draining if self.draining_unanswered_handshake => {
                             TransportError::APPLICATION_ERROR("").into()
                         }
                         StateType::Draining => TransportError::NO_ERROR("").into(),
@@ -2310,13 +2313,6 @@ impl Connection {
         can_send
     }
 
-    fn draining_unanswered_handshake(&self) -> bool {
-        matches!(self.state.as_type(), StateType::Draining)
-            && self.state.is_local_close()
-            && self.side.is_client()
-            && self.total_authed_packets == 0
-    }
-
     /// Schedule a `CONNECTION_CLOSE` frame in every packet number space that currently has keys.
     fn schedule_connection_close(&mut self) {
         for space_id in SpaceId::iter() {
@@ -2568,6 +2564,7 @@ impl Connection {
             match timer {
                 Timer::Conn(timer) => match timer {
                     ConnTimer::Close => {
+                        self.timers.reset();
                         self.state.move_to_drained(None, &mut self.endpoint_events);
                     }
                     ConnTimer::Idle => {
@@ -2767,12 +2764,15 @@ impl Connection {
             return;
         }
 
-        let unheard =
-            self.side.is_client() && self.state.is_handshake() && self.total_authed_packets == 0;
+        let unheard = !reason.is_transport_layer()
+            && self.side.is_client()
+            && self.state.is_handshake()
+            && self.total_authed_packets == 0;
         self.close_common();
         self.schedule_connection_close();
         self.state.move_to_closed_local(reason);
         if unheard {
+            self.draining_unanswered_handshake = true;
             // The server may have received our Initial. Offer one close, but
             // do not wait for a response from a peer we have never heard from.
             self.state.move_to_draining(None, &mut self.endpoint_events);
@@ -2783,8 +2783,12 @@ impl Connection {
                 && let Some(path) = self.paths.get_mut(&PathId::ZERO)
             {
                 let mtu = u64::from(path.data.current_mtu());
-                deadline +=
-                    path.data.pacing_delay(mtu, now).unwrap_or_default() + TIMER_GRANULARITY;
+                let pacing_delay = path.data.pacing_delay(mtu, now).unwrap_or_default();
+                // A configured rate limit can put the next send beyond the normal close timeout.
+                let delay = pacing_delay
+                    .saturating_add(TIMER_GRANULARITY)
+                    .min(self.max_pto_for_space(self.highest_space).saturating_mul(3));
+                deadline = now.checked_add(delay).unwrap_or(now);
             }
             self.timers.set(
                 Timer::Conn(ConnTimer::Close),
@@ -7145,6 +7149,14 @@ impl Connection {
         for path in self.paths.values_mut() {
             path.data.pending_challenge = true;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_at_aead_limit(&mut self, now: Instant) {
+        self.close_inner(
+            now,
+            TransportError::AEAD_LIMIT_REACHED("confidentiality limit reached").into(),
+        );
     }
 
     /// Simulates a protocol violation error for test purposes.

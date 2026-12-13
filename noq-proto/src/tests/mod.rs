@@ -1499,16 +1499,86 @@ fn cancelled_client_without_a_reply_drains_once() {
 fn cancelled_client_retires_even_if_the_socket_stalls() {
     let mut pair = Pair::default();
     let ch = pair.begin_connect(client_config());
+    pair.drive_client();
     let now = pair.time;
     let conn = pair.client_conn_mut(ch);
     conn.close(now, VarInt(1), Bytes::new());
     assert!(conn.poll_endpoint_events().unwrap().is_draining());
     let deadline = conn.poll_timeout().unwrap();
     assert!(deadline - now < Duration::from_millis(100));
+    let mut buf = Vec::with_capacity(DEFAULT_MTU);
+    assert!(
+        conn.poll_transmit(now, NonZeroUsize::MIN, &mut buf)
+            .is_none()
+    );
+    let resume = conn.poll_timeout().unwrap();
+    assert!(now < resume && resume < deadline);
+    conn.handle_timeout(resume);
+    assert!(
+        conn.poll_transmit(resume, NonZeroUsize::MIN, &mut buf)
+            .is_some()
+    );
+    // The socket stays blocked with the encoded close still buffered.
+    assert_eq!(conn.poll_timeout(), Some(deadline));
     conn.handle_timeout(deadline);
+    assert!(conn.poll_timeout().is_none());
     assert!(conn.is_drained());
     assert!(conn.poll_endpoint_events().unwrap().is_drained());
     assert!(conn.poll_endpoint_events().is_none());
+}
+
+#[test]
+fn unanswered_client_close_is_bounded_by_three_probe_timeouts() {
+    let mut pair = Pair::default();
+    let mut config = client_config();
+    let mut transport = TransportConfig::default();
+    transport
+        .initial_rtt(Duration::from_millis(100))
+        .max_outgoing_bytes_per_second(Some(1));
+    config.transport_config(Arc::new(transport));
+    let ch = pair.begin_connect(config);
+    pair.drive_client();
+    let now = pair.time;
+    let conn = pair.client_conn_mut(ch);
+    conn.close(now, VarInt(1), Bytes::new());
+    assert!(conn.poll_endpoint_events().unwrap().is_draining());
+    let deadline = now + Duration::from_millis(900);
+    assert_eq!(conn.poll_timeout(), Some(deadline));
+    let mut buf = Vec::with_capacity(DEFAULT_MTU);
+    assert!(
+        conn.poll_transmit(now, NonZeroUsize::MIN, &mut buf)
+            .is_none()
+    );
+    assert_eq!(conn.poll_timeout(), Some(deadline));
+    conn.handle_timeout(deadline);
+    assert!(conn.is_drained());
+    assert!(conn.poll_timeout().is_none());
+    assert!(conn.poll_endpoint_events().unwrap().is_drained());
+    assert!(conn.poll_endpoint_events().is_none());
+}
+
+#[test]
+fn transport_close_before_server_reply_keeps_its_error() {
+    let mut pair = Pair::default();
+    let ch = pair.begin_connect(client_config());
+    let now = pair.time;
+    let conn = pair.client_conn_mut(ch);
+    conn.close_at_aead_limit(now);
+    assert!(conn.is_closed());
+    assert!(!conn.is_drained());
+    assert!(conn.poll_endpoint_events().is_none());
+    assert_eq!(conn.poll_timeout(), Some(now + Duration::from_millis(2997)));
+    pair.drive();
+    let server = pair.server.assert_accept();
+    assert_matches!(
+        pair.server_conn_mut(server).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::ConnectionClosed(ConnectionClose {
+                error_code: TransportErrorCode::AEAD_LIMIT_REACHED,
+                ..
+            }),
+        })
+    );
 }
 
 #[test]
