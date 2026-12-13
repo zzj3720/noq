@@ -216,6 +216,8 @@ pub struct Connection {
     // Queued non-retransmittable 1-RTT data
     /// Per-space flags indicating whether a CONNECTION_CLOSE frame still needs to be sent
     connection_close_pending: [bool; 3],
+    /// Only set on application cancellation before the client authenticated any packet.
+    draining_unanswered_handshake: bool,
 
     //
     // ACK frequency
@@ -394,6 +396,7 @@ impl Connection {
             timers: TimerTable::default(),
             authentication_failures: 0,
             connection_close_pending: [false; 3],
+            draining_unanswered_handshake: false,
 
             ack_frequency: AckFrequencyState::new(get_max_ack_delay(
                 &TransportParameters::default(),
@@ -1094,6 +1097,12 @@ impl Connection {
                 // Each space's pending flag is cleared once its CONNECTION_CLOSE packet has been
                 // encoded or its keys are discarded.
                 if !self.has_pending_connection_close() {
+                    // The driver polls again after sending the last buffered datagram.
+                    // Retiring earlier could discard it if the socket was not writable.
+                    if self.draining_unanswered_handshake {
+                        self.timers.reset();
+                        self.state.move_to_drained(None, &mut self.endpoint_events);
+                    }
                     for path in self.paths.values_mut() {
                         path.data.app_limited = true;
                     }
@@ -1733,7 +1742,6 @@ impl Connection {
                     builder.frame_space_remaining() > frame::ConnectionClose::SIZE_BOUND,
                     "ACKs should leave space for ConnectionClose"
                 );
-                let stats = &mut self.path_stats.get_mut(path_id).frame_tx;
                 if frame::ConnectionClose::SIZE_BOUND < builder.frame_space_remaining() {
                     let max_frame_size = builder.frame_space_remaining();
                     let close: Close = match self.state.as_type() {
@@ -1746,11 +1754,17 @@ impl Connection {
                                 TransportError::APPLICATION_ERROR("").into()
                             }
                         }
+                        // A cancelled client can already be draining when it sends its
+                        // Initial close. Keep the application error used in Closed.
+                        StateType::Draining if self.draining_unanswered_handshake => {
+                            TransportError::APPLICATION_ERROR("").into()
+                        }
                         StateType::Draining => TransportError::NO_ERROR("").into(),
                         _ => unreachable!(
                             "tried to make a close packet when the connection wasn't closed"
                         ),
                     };
+                    let stats = &mut self.path_stats.get_mut(path_id).frame_tx;
                     builder.write_frame(close.encoder(max_frame_size), stats);
                 }
                 let last_pn = builder.packet_number;
@@ -2550,6 +2564,7 @@ impl Connection {
             match timer {
                 Timer::Conn(timer) => match timer {
                     ConnTimer::Close => {
+                        self.timers.reset();
                         self.state.move_to_drained(None, &mut self.endpoint_events);
                     }
                     ConnTimer::Idle => {
@@ -2745,12 +2760,43 @@ impl Connection {
     /// [`ConnectionLost`]: crate::Event::ConnectionLost
     /// [`Connection::poll`]: super::Connection::poll
     fn close_inner(&mut self, now: Instant, reason: Close) {
-        let was_closed = self.state.is_closed();
-        if !was_closed {
-            self.close_common();
+        if self.state.is_closed() {
+            return;
+        }
+
+        let unheard = !reason.is_transport_layer()
+            && self.side.is_client()
+            && self.state.is_handshake()
+            && self.total_authed_packets == 0;
+        self.close_common();
+        self.schedule_connection_close();
+        self.state.move_to_closed_local(reason);
+        if unheard {
+            self.draining_unanswered_handshake = true;
+            // The server may have received our Initial. Offer one close, but
+            // do not wait for a response from a peer we have never heard from.
+            self.state.move_to_draining(None, &mut self.endpoint_events);
+            // Bound the lifetime even if the path or socket cannot send. Allow
+            // the Initial path's pacer to refill before the fallback fires.
+            let mut deadline = now;
+            if self.has_pending_connection_close()
+                && let Some(path) = self.paths.get_mut(&PathId::ZERO)
+            {
+                let mtu = u64::from(path.data.current_mtu());
+                let pacing_delay = path.data.pacing_delay(mtu, now).unwrap_or_default();
+                // A configured rate limit can put the next send beyond the normal close timeout.
+                let delay = pacing_delay
+                    .saturating_add(TIMER_GRANULARITY)
+                    .min(self.max_pto_for_space(self.highest_space).saturating_mul(3));
+                deadline = now.checked_add(delay).unwrap_or(now);
+            }
+            self.timers.set(
+                Timer::Conn(ConnTimer::Close),
+                deadline,
+                self.qlog.with_time(now),
+            );
+        } else {
             self.set_close_timer(now);
-            self.schedule_connection_close();
-            self.state.move_to_closed_local(reason);
         }
     }
 
@@ -7103,6 +7149,14 @@ impl Connection {
         for path in self.paths.values_mut() {
             path.data.pending_challenge = true;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_at_aead_limit(&mut self, now: Instant) {
+        self.close_inner(
+            now,
+            TransportError::AEAD_LIMIT_REACHED("confidentiality limit reached").into(),
+        );
     }
 
     /// Simulates a protocol violation error for test purposes.
