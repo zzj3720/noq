@@ -1454,6 +1454,85 @@ fn stale_coalesced_datagram_after_path_discard_is_ignored() {
         .handle_event(datagram.into_connection_event(now, PathId::ZERO));
 }
 
+/// Connects and closes a connection, giving its client's first datagram and the server's answer to
+/// it as each was received
+fn connect_and_close_capturing_handshake(pair: &mut Pair) -> (util::Inbound, util::Inbound) {
+    let copy = |queue: &util::InboundQueue| {
+        let (_, inbound) = queue.iter().next().expect("a datagram on its way");
+        util::Inbound {
+            ecn: inbound.ecn,
+            packet: inbound.packet.clone(),
+            remote: inbound.remote,
+            dst_ip: inbound.dst_ip,
+        }
+    };
+    let client_ch = pair.begin_connect(client_config());
+    pair.drive_client();
+    let request = copy(&pair.server.inbound);
+    pair.drive_server();
+    let answer = copy(&pair.client.inbound);
+    pair.drive();
+    pair.server.assert_accept();
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), Bytes::new());
+    pair.drive();
+    assert_eq!(pair.client.known_connections(), 0);
+    assert_eq!(pair.server.known_connections(), 0);
+    (request, answer)
+}
+
+/// A client's first datagram that arrives again by a slower path once its connection has closed is
+/// no new connection to the server.
+#[test]
+fn late_copy_of_client_initial_is_dropped_after_close() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (request, _) = connect_and_close_capturing_handshake(&mut pair);
+
+    let now = pair.time;
+    pair.server.inbound.push(now, request);
+    pair.server.drive(now);
+    pair.server.assert_no_accept();
+    assert_eq!(pair.server.known_connections(), 0);
+    assert!(pair.server.outbound.is_empty(), "the copy was answered");
+
+    // Another connection is made as ever.
+    pair.connect();
+}
+
+/// A server's answer that arrives again once the connection has closed is no new connection to an
+/// endpoint that accepts them as well as making them.
+#[test]
+fn late_copy_of_server_initial_is_dropped_after_close() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.client
+        .endpoint
+        .set_server_config(Some(Arc::new(server_config())));
+    let (_, answer) = connect_and_close_capturing_handshake(&mut pair);
+
+    // Whether such a packet passes for a first one depends on two bits of it under a key made of
+    // its CID, so it is looked at before that.
+    let now = pair.time;
+    let network_path = FourTuple {
+        remote: answer.remote,
+        local_ip: answer.dst_ip,
+    };
+    let dst_cid_len = RandomConnectionIdGenerator::default().cid_len();
+    for bits in 0..16u8 {
+        let mut packet = answer.packet.clone();
+        // The first byte's protected bits, every way they can be.
+        packet[0] = (packet[0] & 0xf0) | bits;
+        assert_eq!(packet[5] as usize, dst_cid_len);
+        let event =
+            pair.client
+                .endpoint
+                .handle(now, network_path, answer.ecn, packet, &mut Vec::new());
+        assert!(event.is_none(), "taken for a new connection");
+    }
+}
+
 #[test]
 fn cancelled_client_without_a_reply_drains_once() {
     let mut pair = Pair::default();
