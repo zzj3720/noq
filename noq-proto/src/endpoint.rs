@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, hash_map},
+    collections::{HashMap, HashSet, VecDeque, hash_map},
     convert::TryFrom,
     fmt, mem,
     net::{IpAddr, SocketAddr},
@@ -244,6 +244,13 @@ impl Endpoint {
                 )),
             }
         } else if event.first_decode.initial_header().is_some() {
+            if self.index.closed_cids.contains(&dst_cid) {
+                // A copy of a handshake packet that came by a slower path than the one the
+                // connection was made and closed on. It is no new connection.
+                trace!("dropping late initial for closed connection {}", dst_cid);
+                return None;
+            }
+
             // Potentially create a new connection
 
             self.handle_first_packet(datagram_len, event, network_path, buf)
@@ -772,7 +779,13 @@ impl Endpoint {
         // with established connections. In the unlikely event that a collision occurs
         // between two connections in the initial phase, both will fail fast and may be
         // retried by the application layer.
-        let local_cid = self.local_cid_generator.generate_cid();
+        // One that a closed connection's Initials were sent to would have the peer's dropped.
+        let local_cid = loop {
+            let cid = self.local_cid_generator.generate_cid();
+            if !self.index.closed_cids.contains(&cid) {
+                break cid;
+            }
+        };
 
         let payload = TokenPayload::Retry {
             address: incoming.network_path.remote,
@@ -884,6 +897,7 @@ impl Endpoint {
 
         let id = self.connections.insert(ConnectionMeta {
             init_cid,
+            handshake_cid: local_cid,
             local_cids: FxHashMap::from_iter([(PathId::ZERO, path_cids)]),
             network_path,
             side,
@@ -1055,6 +1069,8 @@ struct ConnectionIndex {
     /// Incoming stateless resets do not have correct CIDs, so we need this to identify the correct
     /// recipient, if any.
     connection_reset_tokens: ResetTokenTable,
+    /// CIDs that Initials of recently closed connections were sent to
+    closed_cids: ClosedCids,
 }
 
 impl ConnectionIndex {
@@ -1123,7 +1139,9 @@ impl ConnectionIndex {
     fn remove(&mut self, conn: &ConnectionMeta) {
         if conn.side.is_server() {
             self.remove_initial(conn.init_cid);
+            self.closed_cids.insert(conn.init_cid);
         }
+        self.closed_cids.insert(conn.handshake_cid);
         for cid in conn
             .local_cids
             .values()
@@ -1175,9 +1193,49 @@ impl ConnectionIndex {
     }
 }
 
+/// The CIDs that Initials of recently closed connections were sent to, the oldest forgotten first
+///
+/// When a client sends its Initial on several paths at once, the copy on a slow path can arrive
+/// after the connection was made on a fast one, used and closed. Without this the server takes
+/// that copy for a new connection and answers it until its handshake times out, and the client,
+/// which no longer knows the connection either, takes each answer for a new connection whose first
+/// packet fails to authenticate.
+///
+/// CIDs are matched exactly, so a new connection is never mistaken for a closed one.
+#[derive(Debug, Default)]
+struct ClosedCids {
+    /// Uses a standard `HashMap` hasher to protect against hash collision attacks, since the
+    /// initial CIDs are chosen by the peer.
+    known: HashSet<ConnectionId>,
+    order: VecDeque<ConnectionId>,
+}
+
+impl ClosedCids {
+    /// How many are kept: two for each connection accepted, one for each made
+    const MAX: usize = 4096;
+
+    fn insert(&mut self, cid: ConnectionId) {
+        if cid.is_empty() || !self.known.insert(cid) {
+            return;
+        }
+        self.order.push_back(cid);
+        if self.order.len() > Self::MAX
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.known.remove(&oldest);
+        }
+    }
+
+    fn contains(&self, cid: &ConnectionId) -> bool {
+        self.known.contains(cid)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ConnectionMeta {
     init_cid: ConnectionId,
+    /// The first CID we issued, which the peer's handshake packets are sent to
+    handshake_cid: ConnectionId,
     /// Locally issues CIDs for each path
     local_cids: FxHashMap<PathId, PathLocalCids>,
     /// Remote/local addresses the connection began with
@@ -1606,6 +1664,23 @@ impl ResetTokenTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_cids_forget_the_oldest() {
+        let cid = |n: usize| ConnectionId::new(&(n as u64).to_be_bytes());
+        let mut closed = ClosedCids::default();
+        for n in 0..ClosedCids::MAX {
+            closed.insert(cid(n));
+        }
+        assert!(closed.contains(&cid(0)));
+
+        closed.insert(cid(ClosedCids::MAX));
+        assert!(!closed.contains(&cid(0)));
+        assert!(closed.contains(&cid(1)));
+        assert!(closed.contains(&cid(ClosedCids::MAX)));
+        assert_eq!(closed.known.len(), ClosedCids::MAX);
+        assert_eq!(closed.order.len(), ClosedCids::MAX);
+    }
 
     #[test]
     fn assemble_contiguous() {
