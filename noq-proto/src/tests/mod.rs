@@ -5,7 +5,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -40,7 +40,7 @@ use crate::{
     crypto::rustls::{QuicServerConfig, configured_provider},
     frame::{self, Frame, FrameStruct},
     packet::{FixedLengthConnectionIdParser, PartialDecode},
-    shared::{ConnectionEventInner, DatagramConnectionEvent},
+    shared::{ConnectionEventInner, ConnectionId, DatagramConnectionEvent},
     tests::util::{BwLimitConfig, BwLimitedRouting},
     transport_parameters::TransportParameters,
 };
@@ -1454,23 +1454,24 @@ fn stale_coalesced_datagram_after_path_discard_is_ignored() {
         .handle_event(datagram.into_connection_event(now, PathId::ZERO));
 }
 
+/// A copy of the first datagram on its way to `endpoint`
+fn first_inbound(endpoint: &util::TestEndpoint) -> util::Inbound {
+    let (_, inbound) = endpoint
+        .inbound
+        .iter()
+        .next()
+        .expect("a datagram on its way");
+    inbound.clone()
+}
+
 /// Connects and closes a connection, giving its client's first datagram and the server's answer to
 /// it as each was received
 fn connect_and_close_capturing_handshake(pair: &mut Pair) -> (util::Inbound, util::Inbound) {
-    let copy = |queue: &util::InboundQueue| {
-        let (_, inbound) = queue.iter().next().expect("a datagram on its way");
-        util::Inbound {
-            ecn: inbound.ecn,
-            packet: inbound.packet.clone(),
-            remote: inbound.remote,
-            dst_ip: inbound.dst_ip,
-        }
-    };
     let client_ch = pair.begin_connect(client_config());
     pair.drive_client();
-    let request = copy(&pair.server.inbound);
+    let request = first_inbound(&pair.server);
     pair.drive_server();
-    let answer = copy(&pair.client.inbound);
+    let answer = first_inbound(&pair.client);
     pair.drive();
     pair.server.assert_accept();
     let now = pair.time;
@@ -1531,6 +1532,79 @@ fn late_copy_of_server_initial_is_dropped_after_close() {
                 .handle(now, network_path, answer.ecn, packet, &mut Vec::new());
         assert!(event.is_none(), "taken for a new connection");
     }
+}
+
+/// A handshake that both sides gave up leaves nothing for a late copy of its first datagram to start
+/// again.
+#[test]
+fn late_copy_of_client_initial_is_dropped_after_given_up_handshake() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let client_ch = pair.begin_connect(client_config());
+    pair.drive_client();
+    let request = first_inbound(&pair.server);
+    pair.drive_server();
+    let server_ch = pair.server.assert_accept();
+    // The answer never gets there.
+    pair.client.inbound = util::InboundQueue::new();
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), Bytes::new());
+    pair.server_conn_mut(server_ch)
+        .close(now, VarInt(0), Bytes::new());
+    pair.drive();
+    assert_eq!(pair.client.known_connections(), 0);
+    assert_eq!(pair.server.known_connections(), 0);
+
+    let now = pair.time;
+    pair.server.inbound.push(now, request);
+    pair.server.drive(now);
+    pair.server.assert_no_accept();
+    assert_eq!(pair.server.known_connections(), 0);
+}
+
+/// A Retry never asks the client to send its Initials to a CID whose Initials are dropped.
+#[test]
+fn retry_does_not_reuse_cid_of_closed_connection() {
+    /// Gives the CIDs it was told to first, then random ones
+    struct ToldCidGenerator(Arc<Mutex<Vec<ConnectionId>>>);
+
+    impl ConnectionIdGenerator for ToldCidGenerator {
+        fn generate_cid(&mut self) -> ConnectionId {
+            let told = self.0.lock().unwrap().pop();
+            told.unwrap_or_else(|| RandomConnectionIdGenerator::default().generate_cid())
+        }
+
+        fn cid_len(&self) -> usize {
+            RandomConnectionIdGenerator::default().cid_len()
+        }
+
+        fn cid_lifetime(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    let _guard = subscribe();
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let mut endpoint_config = EndpointConfig::default();
+    endpoint_config.cid_generator(Arc::new({
+        let told = told.clone();
+        move || Box::new(ToldCidGenerator(told.clone()))
+    }));
+    let mut pair = Pair::new(Arc::new(endpoint_config), server_config());
+    let (_, answer) = connect_and_close_capturing_handshake(&mut pair);
+
+    // The server's CID in its answer: after the first byte, the version and the client's CID.
+    let at = 6 + answer.packet[5] as usize;
+    let len = answer.packet[at] as usize;
+    let closed = ConnectionId::new(&answer.packet[at + 1..at + 1 + len]);
+
+    pair.server.handle_incoming = Box::new(validate_incoming);
+    pair.begin_connect(client_config());
+    told.lock().unwrap().push(closed);
+    pair.drive();
+    assert!(told.lock().unwrap().is_empty(), "never asked for");
+    pair.server.assert_accept();
 }
 
 #[test]

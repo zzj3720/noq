@@ -779,7 +779,13 @@ impl Endpoint {
         // with established connections. In the unlikely event that a collision occurs
         // between two connections in the initial phase, both will fail fast and may be
         // retried by the application layer.
-        let local_cid = self.local_cid_generator.generate_cid();
+        // One that a closed connection's Initials were sent to would have the peer's dropped.
+        let local_cid = loop {
+            let cid = self.local_cid_generator.generate_cid();
+            if !self.index.closed_cids.contains(&cid) {
+                break cid;
+            }
+        };
 
         let payload = TokenPayload::Retry {
             address: incoming.network_path.remote,
@@ -1658,6 +1664,23 @@ impl ResetTokenTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_cids_forget_the_oldest() {
+        let cid = |n: usize| ConnectionId::new(&(n as u64).to_be_bytes());
+        let mut closed = ClosedCids::default();
+        for n in 0..ClosedCids::MAX {
+            closed.insert(cid(n));
+        }
+        assert!(closed.contains(&cid(0)));
+
+        closed.insert(cid(ClosedCids::MAX));
+        assert!(!closed.contains(&cid(0)));
+        assert!(closed.contains(&cid(1)));
+        assert!(closed.contains(&cid(ClosedCids::MAX)));
+        assert_eq!(closed.known.len(), ClosedCids::MAX);
+        assert_eq!(closed.order.len(), ClosedCids::MAX);
+    }
 
     #[test]
     fn assemble_contiguous() {
