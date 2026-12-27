@@ -3442,6 +3442,26 @@ impl Connection {
         let path_data = self.path_data_mut(path_id);
         path_data.pto_count = path_data.pto_count.saturating_add(1);
         self.set_loss_detection_timer(now, path_id);
+        let timer = Timer::PerPath(path_id, PathTimer::LossDetection);
+        if self.timers.get(timer).is_some_and(|t| t <= now) {
+            // If the clock jumped far past `last_ack_eliciting + duration` (e.g. device
+            // sleep/wake or a stale multipath path while another path keeps ConnTimer::Idle
+            // alive), re-arming from `last_ack_eliciting` leaves the deadline <= now. Clamp it
+            // strictly into the future so handle_timeout fires one PTO, drains other expired
+            // timers like PathIdle, and returns to poll_transmit to send the probe.
+            let path_data = self.path_data(path_id);
+            let max_interval = self.pto_max_interval(path_data);
+            let max_ack_delay = if space == SpaceId::Data {
+                self.ack_frequency.max_ack_delay_for_pto()
+            } else {
+                Duration::ZERO
+            };
+            let pto_base = path_data.rtt.pto_base().saturating_add(max_ack_delay);
+            let step = pto_duration(pto_base, max_interval, path_data.pto_count)
+                .min(max_interval)
+                .max(TIMER_GRANULARITY);
+            self.timers.set(timer, now + step, self.qlog.with_time(now));
+        }
     }
 
     /// Detect any lost packets
@@ -3776,6 +3796,23 @@ impl Connection {
             .min_by_key(|&(time, _)| time)
     }
 
+    /// Returns the maximum interval between successive tail-loss probes for `path`.
+    fn pto_max_interval(&self, path: &PathData) -> Duration {
+        if path.rtt.get() > SLOW_RTT_THRESHOLD {
+            // For slow links we want to increase the interval beyond 2s.
+            path.rtt.get().saturating_mul(3) / 2
+        } else if let Some(idle) = path.idle_timeout.or(self.idle_timeout)
+            && idle <= MIN_IDLE_FOR_FAST_PTO
+        {
+            // If the idle timeout is relatively low, cap at 1s so we get plenty of retries
+            // before the idle timeout fires.
+            MAX_PTO_FAST_INTERVAL
+        } else {
+            // Otherwise cap to 2s.
+            MAX_PTO_INTERVAL
+        }
+    }
+
     /// Returns the earliest next PTO should fire for all spaces on a path.
     ///
     /// This needs to be fully deterministic because it is also used to determine the PTO
@@ -3787,20 +3824,7 @@ impl Connection {
         let path = self.path(path_id)?;
         let pto_count = path.pto_count;
 
-        // Cap the maximum interval between two tail-loss probes.
-        let max_interval = if path.rtt.get() > SLOW_RTT_THRESHOLD {
-            // For slow links we want to increase the interval beyond 2s.
-            (path.rtt.get() * 3) / 2
-        } else if let Some(idle) = path.idle_timeout.or(self.idle_timeout)
-            && idle <= MIN_IDLE_FOR_FAST_PTO
-        {
-            // If the idle timeout is relatively low, cap at 1s so we get plenty of retries
-            // before the idle timeout fires.
-            MAX_PTO_FAST_INTERVAL
-        } else {
-            // Otherwise cap to 2s.
-            MAX_PTO_INTERVAL
-        };
+        let max_interval = self.pto_max_interval(path);
 
         if path_id == PathId::ZERO
             && path.in_flight.ack_eliciting == 0
@@ -3849,14 +3873,8 @@ impl Connection {
                 } else {
                     Duration::ZERO
                 };
-                let pto_base = path.rtt.pto_base() + max_ack_delay;
-                let mut duration = pto_base;
-                for i in 1..=pto_count {
-                    let exponential_duration = pto_base * 2u32.pow(i.min(MAX_BACKOFF_EXPONENT));
-                    let max_duration = duration + max_interval;
-                    duration = exponential_duration.min(max_duration);
-                }
-                duration
+                let pto_base = path.rtt.pto_base().saturating_add(max_ack_delay);
+                pto_duration(pto_base, max_interval, pto_count)
             };
 
             let Some(last_ack_eliciting) = pns.time_of_last_ack_eliciting_packet else {
@@ -7184,6 +7202,57 @@ impl Connection {
     }
 
     #[cfg(test)]
+    pub(crate) fn pto_count(&self, path_id: PathId) -> u32 {
+        self.path_data(path_id).pto_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loss_probes(&self, space: SpaceId, path_id: PathId) -> u32 {
+        self.spaces[space]
+            .number_spaces
+            .get(&path_id)
+            .map_or(0, |pns| pns.loss_probes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_path_abandoned(&self, path_id: PathId) -> bool {
+        self.abandoned_paths.contains(&path_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loss_detection_timeout(&self, path_id: PathId) -> Option<Instant> {
+        self.timers
+            .get(Timer::PerPath(path_id, PathTimer::LossDetection))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path_idle_timeout(&self, path_id: PathId) -> Option<Instant> {
+        self.timers
+            .get(Timer::PerPath(path_id, PathTimer::PathIdle))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_loss_time(&self, space: SpaceId, path_id: PathId) -> bool {
+        self.spaces[space]
+            .number_spaces
+            .get(&path_id)
+            .is_some_and(|pns| pns.loss_time.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pto_base_for_space(&self, space: SpaceId, path_id: PathId) -> Duration {
+        let max_ack_delay = if space == SpaceId::Data {
+            self.ack_frequency.max_ack_delay_for_pto()
+        } else {
+            Duration::ZERO
+        };
+        self.path_data(path_id)
+            .rtt
+            .pto_base()
+            .saturating_add(max_ack_delay)
+    }
+
+    #[cfg(test)]
     pub(crate) fn exhaust_initial_aead_budget(&mut self) {
         let remaining = self
             .crypto_state
@@ -7846,6 +7915,28 @@ fn get_max_ack_delay(params: &TransportParameters) -> Duration {
 /// Prevents overflow and improves behavior in extreme circumstances.
 const MAX_BACKOFF_EXPONENT: u32 = 16;
 
+/// Computes the capped-interval exponential backoff duration for tail-loss probes in O(1).
+///
+/// The first `MAX_BACKOFF_EXPONENT` probes double the duration, capping each step's increase
+/// at `max_interval`. Beyond `MAX_BACKOFF_EXPONENT`, the exponential cap stops growing, so
+/// each additional probe advances linearly by `max_interval` up to
+/// `pto_base * 2^MAX_BACKOFF_EXPONENT`.
+fn pto_duration(pto_base: Duration, max_interval: Duration, pto_count: u32) -> Duration {
+    let mut duration = pto_base;
+    let exp_steps = pto_count.min(MAX_BACKOFF_EXPONENT);
+    for i in 1..=exp_steps {
+        let exponential_duration = pto_base.saturating_mul(1u32 << i);
+        let max_duration = duration.saturating_add(max_interval);
+        duration = exponential_duration.min(max_duration);
+    }
+    if pto_count > MAX_BACKOFF_EXPONENT {
+        let exp_cap = pto_base.saturating_mul(1u32 << MAX_BACKOFF_EXPONENT);
+        let extra = max_interval.saturating_mul(pto_count - MAX_BACKOFF_EXPONENT);
+        duration = duration.saturating_add(extra).min(exp_cap);
+    }
+    duration
+}
+
 /// The max interval between successive tail-loss probes.
 ///
 /// This is the "normal" value we use.
@@ -8070,5 +8161,86 @@ mod tests {
         assert!(t.contains(&PathId(2)));
         assert!(t.contains(&PathId(3)));
         assert_eq!(t.max(), Some(PathId(3)));
+    }
+
+    #[test]
+    fn pto_duration_matches_linear_loop_and_handles_extremes() {
+        fn reference_pto_duration(
+            pto_base: Duration,
+            max_interval: Duration,
+            pto_count: u32,
+        ) -> Duration {
+            let mut duration = pto_base;
+            for i in 1..=pto_count {
+                let exponential_duration = pto_base * 2u32.pow(i.min(MAX_BACKOFF_EXPONENT));
+                let max_duration = duration + max_interval;
+                duration = exponential_duration.min(max_duration);
+            }
+            duration
+        }
+
+        let bases = [
+            Duration::from_micros(100),
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+            Duration::from_millis(25),
+            Duration::from_millis(500),
+            Duration::from_secs(5),
+        ];
+        let max_intervals = [
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_millis(7500),
+        ];
+
+        for pto_base in bases {
+            for max_interval in max_intervals {
+                for pto_count in 0..=500 {
+                    assert_eq!(
+                        pto_duration(pto_base, max_interval, pto_count),
+                        reference_pto_duration(pto_base, max_interval, pto_count),
+                        "mismatch for pto_base={pto_base:?}, max_interval={max_interval:?}, pto_count={pto_count}"
+                    );
+                }
+            }
+        }
+
+        // Extreme values: O(1), zero panic.
+        #[cfg(not(target_arch = "wasm32"))]
+        let start = std::time::Instant::now();
+        assert_eq!(
+            pto_duration(Duration::from_millis(25), MAX_PTO_INTERVAL, u32::MAX),
+            Duration::from_millis(25) * (1u32 << MAX_BACKOFF_EXPONENT)
+        );
+        assert_eq!(
+            pto_duration(Duration::from_secs(5), MAX_PTO_INTERVAL, u32::MAX),
+            Duration::from_secs(5) * (1u32 << MAX_BACKOFF_EXPONENT)
+        );
+        assert_eq!(
+            pto_duration(Duration::ZERO, MAX_PTO_INTERVAL, u32::MAX),
+            Duration::ZERO
+        );
+        assert_eq!(
+            pto_duration(Duration::ZERO, Duration::ZERO, 0),
+            Duration::ZERO
+        );
+        assert_eq!(
+            pto_duration(Duration::ZERO, Duration::ZERO, u32::MAX),
+            Duration::ZERO
+        );
+        assert_eq!(
+            pto_duration(Duration::from_millis(25), Duration::ZERO, u32::MAX),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            pto_duration(Duration::MAX, MAX_PTO_INTERVAL, u32::MAX),
+            Duration::MAX
+        );
+        assert_eq!(
+            pto_duration(Duration::from_millis(25), Duration::MAX, u32::MAX),
+            Duration::from_millis(25) * (1u32 << MAX_BACKOFF_EXPONENT)
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

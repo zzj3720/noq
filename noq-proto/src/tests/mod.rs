@@ -5610,3 +5610,311 @@ fn closed_connection_does_not_send_non_close_packets_between_space_closes() {
         "expected no further transmits after closing all spaces"
     );
 }
+
+#[test]
+fn handle_timeout_does_not_spin_past_pto_cap_or_starve_path_idle() {
+    let _guard = subscribe();
+    let idle_timeout = Duration::from_secs(10_000);
+    let mut transport_cfg = TransportConfig::default();
+    transport_cfg.initial_rtt(Duration::from_millis(1));
+    transport_cfg.max_idle_timeout(Some(idle_timeout.try_into().unwrap()));
+
+    // Sub-case A: single path where `now` jumps past `last_ack_eliciting + pto_base * 2^16`
+    // while `ConnTimer::Idle` has not yet expired.
+    {
+        let mut pair = ConnPair::builder()
+            .with_latency(Duration::from_millis(1))
+            .with_transport_cfg(transport_cfg.clone())
+            .disable_mtud_discovery()
+            .connect();
+        let t0 = pair.time;
+        let conn = pair.conn_mut(Client);
+        let pto_base = conn.pto_base_for_space(crate::packet::SpaceId::Data, PathId::ZERO);
+        let exp_cap = pto_base * (1u32 << 16);
+        assert!(
+            exp_cap + Duration::from_secs(60) < idle_timeout,
+            "expected exp_cap ({exp_cap:?}) well below idle_timeout ({idle_timeout:?})"
+        );
+        conn.ping();
+        let mut buf = Vec::with_capacity(DEFAULT_MTU);
+        let sent = conn.poll_transmit(t0, NonZeroUsize::MIN, &mut buf);
+        assert!(sent.is_some(), "expected in-flight PING packet");
+        assert!(conn.loss_detection_timeout(PathId::ZERO).is_some());
+        let pto_before = conn.pto_count(PathId::ZERO);
+        let probes_before = conn.loss_probes(crate::packet::SpaceId::Data, PathId::ZERO);
+
+        let now = t0 + exp_cap + Duration::from_secs(10);
+        conn.handle_timeout(now);
+        assert_eq!(conn.pto_count(PathId::ZERO), pto_before + 1);
+        assert_eq!(
+            conn.loss_probes(crate::packet::SpaceId::Data, PathId::ZERO),
+            probes_before + 2
+        );
+        let next_timeout = conn
+            .poll_timeout()
+            .expect("expected future LossDetection timeout");
+        assert!(
+            next_timeout > now,
+            "poll_timeout ({next_timeout:?}) must be strictly after now ({now:?})"
+        );
+        assert!(
+            !conn.is_closed(),
+            "connection must not close before ConnTimer::Idle"
+        );
+
+        // Following poll_transmit(now) must emit the probe packet and re-arm past now.
+        buf.clear();
+        let probe = conn.poll_transmit(now, NonZeroUsize::MIN, &mut buf);
+        assert!(probe.is_some(), "expected PTO probe transmit");
+        assert!(
+            conn.loss_detection_timeout(PathId::ZERO)
+                .is_some_and(|t| t > now)
+        );
+    }
+
+    // Sub-case B: multipath where PathIdle on path 0 expires before `now` while path 1 keeps
+    // ConnTimer::Idle alive; LossDetection must fire once and must not starve PathIdle.
+    {
+        let mut pair = ConnPair::builder()
+            .with_latency(Duration::from_millis(1))
+            .with_transport_cfg(transport_cfg)
+            .enable_multipath()
+            .disable_mtud_discovery()
+            .connect();
+        let server_addr = pair.routes.public_server_addr();
+        let path1 = pair
+            .open_path(
+                Client,
+                FourTuple::from_remote(server_addr),
+                PathStatus::Available,
+            )
+            .expect("open replacement path");
+        pair.drive();
+
+        let t0 = pair.time;
+        let conn = pair.conn_mut(Client);
+        let pto_base = conn.pto_base_for_space(crate::packet::SpaceId::Data, PathId::ZERO);
+        let exp_cap = pto_base * (1u32 << 16);
+        assert!(exp_cap + Duration::from_secs(60) < idle_timeout);
+        conn.set_path_max_idle_timeout(t0, PathId::ZERO, Some(exp_cap + Duration::from_secs(5)))
+            .expect("set path 0 idle timeout");
+        conn.ping_path(PathId::ZERO).expect("ping path 0");
+        let mut buf = Vec::with_capacity(DEFAULT_MTU);
+        let sent = conn.poll_transmit(t0, NonZeroUsize::MIN, &mut buf);
+        assert!(sent.is_some(), "expected in-flight PING on path 0");
+        assert!(conn.loss_detection_timeout(PathId::ZERO).is_some());
+        assert!(conn.path_idle_timeout(PathId::ZERO).is_some());
+        assert!(!conn.is_path_abandoned(path1));
+        let pto_before = conn.pto_count(PathId::ZERO);
+
+        let now = t0 + exp_cap + Duration::from_secs(10);
+        conn.handle_timeout(now);
+        assert_eq!(conn.pto_count(PathId::ZERO), pto_before + 1);
+        assert!(
+            conn.is_path_abandoned(PathId::ZERO),
+            "PathIdle must not be starved by LossDetection"
+        );
+        assert!(conn.path_idle_timeout(PathId::ZERO).is_none());
+        assert!(
+            conn.poll_timeout().is_none_or(|t| t > now),
+            "poll_timeout must be strictly after now after draining expired timers"
+        );
+    }
+}
+
+#[test]
+fn handle_timeout_avoids_pto_storm_on_large_clock_jump() {
+    let _guard = subscribe();
+    let idle_timeout = Duration::from_secs(600);
+    let mut transport_cfg = TransportConfig::default();
+    transport_cfg.initial_rtt(Duration::from_millis(1));
+    transport_cfg.max_idle_timeout(Some(idle_timeout.try_into().unwrap()));
+
+    let mut pair = ConnPair::builder()
+        .with_latency(Duration::from_millis(1))
+        .with_transport_cfg(transport_cfg)
+        .disable_mtud_discovery()
+        .connect();
+    let t0 = pair.time;
+    let conn = pair.conn_mut(Client);
+    let pto_base = conn.pto_base_for_space(crate::packet::SpaceId::Data, PathId::ZERO);
+    let exp_cap = pto_base * (1u32 << 16);
+    let jump = Duration::from_secs(120);
+    assert!(
+        jump < exp_cap && jump < idle_timeout,
+        "expected jump ({jump:?}) below exp_cap ({exp_cap:?}) and idle_timeout ({idle_timeout:?})"
+    );
+
+    conn.ping();
+    let mut buf = Vec::with_capacity(DEFAULT_MTU);
+    assert!(conn.poll_transmit(t0, NonZeroUsize::MIN, &mut buf).is_some());
+    assert!(conn.loss_detection_timeout(PathId::ZERO).is_some());
+    let pto_before = conn.pto_count(PathId::ZERO);
+    let probes_before = conn.loss_probes(crate::packet::SpaceId::Data, PathId::ZERO);
+
+    let now = t0 + jump;
+    conn.handle_timeout(now);
+    assert_eq!(conn.pto_count(PathId::ZERO), pto_before + 1);
+    assert_eq!(
+        conn.loss_probes(crate::packet::SpaceId::Data, PathId::ZERO),
+        probes_before + 2
+    );
+    let expected_step = (pto_base * 2)
+        .min(Duration::from_secs(2))
+        .max(crate::TIMER_GRANULARITY);
+    assert_eq!(
+        conn.loss_detection_timeout(PathId::ZERO),
+        Some(now + expected_step)
+    );
+    assert!(conn.poll_timeout().is_some_and(|t| t > now));
+
+    // Sending the probe packet re-arms LossDetection relative to `now`.
+    buf.clear();
+    assert!(conn.poll_transmit(now, NonZeroUsize::MIN, &mut buf).is_some());
+    assert!(
+        conn.loss_detection_timeout(PathId::ZERO)
+            .is_some_and(|t| t > now)
+    );
+}
+
+#[test]
+fn handle_timeout_clamps_step_to_max_interval_without_transmit() {
+    let _guard = subscribe();
+    let max_interval = Duration::from_secs(2);
+    let idle_timeout = Duration::from_secs(10_000);
+    let mut transport_cfg = TransportConfig::default();
+    transport_cfg.initial_rtt(Duration::from_millis(1));
+    transport_cfg.max_idle_timeout(Some(idle_timeout.try_into().unwrap()));
+
+    let mut pair = ConnPair::builder()
+        .with_latency(Duration::from_millis(1))
+        .with_transport_cfg(transport_cfg)
+        .disable_mtud_discovery()
+        .connect();
+    let t0 = pair.time;
+    let conn = pair.conn_mut(Client);
+    let pto_base = conn.pto_base_for_space(crate::packet::SpaceId::Data, PathId::ZERO);
+    assert!(
+        pto_base * (1u32 << 10) > max_interval,
+        "expected pto_base ({pto_base:?}) * 2^10 > max_interval ({max_interval:?})"
+    );
+
+    conn.ping();
+    let mut buf = Vec::with_capacity(DEFAULT_MTU);
+    assert!(conn.poll_transmit(t0, NonZeroUsize::MIN, &mut buf).is_some());
+    let mut cur = t0 + Duration::from_secs(120);
+    let mut prev_pto = conn.pto_count(PathId::ZERO);
+    let mut prev_probes = conn.loss_probes(crate::packet::SpaceId::Data, PathId::ZERO);
+
+    // Advance directly to each clamped deadline without sending a probe packet.
+    for _ in 0..10 {
+        conn.handle_timeout(cur);
+        assert_eq!(conn.pto_count(PathId::ZERO), prev_pto + 1);
+        assert_eq!(
+            conn.loss_probes(crate::packet::SpaceId::Data, PathId::ZERO),
+            prev_probes + 2
+        );
+        prev_pto += 1;
+        prev_probes += 2;
+        let next = conn
+            .loss_detection_timeout(PathId::ZERO)
+            .expect("expected clamped LossDetection timeout");
+        assert!(next > cur, "next ({next:?}) must be strictly after cur ({cur:?})");
+        assert!(
+            next - cur <= max_interval,
+            "clamped step ({:?}) must not exceed max_interval ({max_interval:?})",
+            next - cur
+        );
+        cur = next;
+    }
+
+    // By pto_count == 10, uncapped pto_duration exceeds max_interval so step must clamp to it.
+    conn.handle_timeout(cur);
+    assert_eq!(conn.pto_count(PathId::ZERO), prev_pto + 1);
+    assert_eq!(
+        conn.loss_detection_timeout(PathId::ZERO),
+        Some(cur + max_interval)
+    );
+}
+
+#[test]
+fn handle_timeout_loss_time_fallthrough_to_expired_pto_fires_once() {
+    let _guard = subscribe();
+    let latency = Duration::from_millis(20);
+    let idle_timeout = Duration::from_secs(10_000);
+    let mut transport_cfg = TransportConfig::default();
+    transport_cfg.deterministic_packet_numbers(true);
+    transport_cfg.initial_rtt(latency * 2);
+    transport_cfg.max_idle_timeout(Some(idle_timeout.try_into().unwrap()));
+
+    let mut pair = ConnPair::builder()
+        .with_latency(latency)
+        .with_transport_cfg(transport_cfg)
+        .disable_mtud_discovery()
+        .connect();
+    let t0 = pair.time;
+
+    // Packet A (lost): dropped before reaching the server.
+    pair.conn_mut(Client).ping();
+    pair.drive_client();
+    pair.server.inbound.clear();
+
+    // Packets B and C: delivered so the server immediately ACKs [B..=C] (below packet threshold
+    // of 3 relative to A), setting a time-threshold loss_time on the client.
+    pair.conn_mut(Client).ping();
+    pair.drive_client();
+    pair.conn_mut(Client).ping();
+    pair.drive_client();
+
+    pair.time += latency;
+    pair.drive_server();
+    pair.time += latency;
+    let t_ack = pair.time;
+    pair.client.drive_incoming(t_ack);
+    let events: Vec<_> = pair
+        .client
+        .conn_events
+        .values_mut()
+        .flat_map(|q| q.drain(..))
+        .collect();
+    assert!(!events.is_empty(), "expected server ACK events");
+    let conn = pair.conn_mut(Client);
+    for event in events {
+        conn.handle_event(event);
+    }
+    assert!(
+        conn.has_loss_time(crate::packet::SpaceId::Data, PathId::ZERO),
+        "expected time-threshold loss_time after out-of-order ACK"
+    );
+
+    // Packet D (unacked, pn > largest_acked): stays in flight after A is declared lost so
+    // set_loss_detection_timer falls through to an overdue PTO deadline.
+    conn.ping();
+    let mut buf = Vec::with_capacity(DEFAULT_MTU);
+    assert!(
+        conn.poll_transmit(t_ack, NonZeroUsize::MIN, &mut buf)
+            .is_some()
+    );
+    assert!(conn.has_loss_time(crate::packet::SpaceId::Data, PathId::ZERO));
+    let lost_before = conn.path_stats(PathId::ZERO).unwrap().lost_packets;
+    let pto_before = conn.pto_count(PathId::ZERO);
+    let probes_before = conn.loss_probes(crate::packet::SpaceId::Data, PathId::ZERO);
+
+    let now = t0 + Duration::from_secs(120);
+    conn.handle_timeout(now);
+    assert!(!conn.has_loss_time(crate::packet::SpaceId::Data, PathId::ZERO));
+    assert_eq!(
+        conn.path_stats(PathId::ZERO).unwrap().lost_packets,
+        lost_before + 1
+    );
+    assert_eq!(conn.pto_count(PathId::ZERO), pto_before + 1);
+    assert_eq!(
+        conn.loss_probes(crate::packet::SpaceId::Data, PathId::ZERO),
+        probes_before + 2
+    );
+    assert!(
+        conn.loss_detection_timeout(PathId::ZERO)
+            .is_some_and(|t| t > now)
+    );
+    assert!(conn.poll_timeout().is_some_and(|t| t > now));
+}
