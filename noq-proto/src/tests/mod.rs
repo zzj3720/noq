@@ -1914,6 +1914,121 @@ fn idle_timeout() {
 }
 
 #[test]
+fn late_ack_does_not_extend_idle_timeout() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (_, server_ch) = pair.connect();
+    pair.routes.set_latency(Duration::from_secs(10));
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive();
+    let rtt = pair.server_conn_mut(server_ch).rtt(PathId::ZERO).unwrap();
+    assert!(rtt > Duration::from_secs(2), "the smoothed RTT is {rtt:?}");
+    let start = pair.time;
+
+    loop {
+        pair.drive_client();
+        pair.server.inbound.clear();
+        pair.drive_server();
+        if pair.server_conn_mut(server_ch).is_closed() {
+            break;
+        }
+        assert!(pair.advance_time());
+    }
+
+    assert!(
+        pair.time - start <= Duration::from_secs(60),
+        "closed after {:?}",
+        pair.time - start
+    );
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::TimedOut,
+        })
+    );
+}
+
+#[test]
+fn late_ack_does_not_extend_close_timer() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (_, server_ch) = pair.connect();
+    pair.routes.set_latency(Duration::from_secs(10));
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive();
+    let rtt = pair.server_conn_mut(server_ch).rtt(PathId::ZERO).unwrap();
+    assert!(rtt > Duration::from_secs(2), "the smoothed RTT is {rtt:?}");
+    let start = pair.time;
+    pair.server_conn_mut(server_ch)
+        .close(start, VarInt(0), Bytes::new());
+
+    loop {
+        pair.drive_client();
+        pair.server.inbound.clear();
+        pair.drive_server();
+        if pair.server_conn_mut(server_ch).is_drained() {
+            break;
+        }
+        assert!(pair.advance_time());
+    }
+
+    assert!(
+        pair.time - start <= Duration::from_secs(60),
+        "drained after {:?}",
+        pair.time - start
+    );
+}
+
+#[test]
+fn configured_idle_timeout_above_cap_is_not_truncated() {
+    let _guard = subscribe();
+    let idle_timeout = Duration::from_secs(120);
+    let mut transport = TransportConfig::default();
+    transport.max_idle_timeout(Some(idle_timeout.try_into().unwrap()));
+    let transport = Arc::new(transport);
+    let server = ServerConfig {
+        transport: transport.clone(),
+        ..server_config()
+    };
+    let mut client = client_config();
+    client.transport_config(transport);
+    let mut pair = Pair::new(Default::default(), server);
+    let (_, server_ch) = pair.connect_with(client);
+    pair.routes.set_latency(Duration::from_secs(10));
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive();
+    let rtt = pair.server_conn_mut(server_ch).rtt(PathId::ZERO).unwrap();
+    assert!(rtt > Duration::from_secs(2), "the smoothed RTT is {rtt:?}");
+    let start = pair.time;
+
+    loop {
+        pair.drive_client();
+        pair.server.inbound.clear();
+        pair.drive_server();
+        if pair.server_conn_mut(server_ch).is_closed() {
+            break;
+        }
+        assert!(pair.advance_time());
+    }
+
+    let elapsed = pair.time - start;
+    assert!(
+        elapsed >= idle_timeout,
+        "configured {idle_timeout:?} idle timeout was truncated to {elapsed:?}"
+    );
+    assert!(
+        elapsed <= idle_timeout + Duration::from_secs(1),
+        "closed after {elapsed:?}, expected ~{idle_timeout:?}"
+    );
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::TimedOut,
+        })
+    );
+}
+
+#[test]
 fn connection_close_sends_acks() {
     let _guard = subscribe();
     let mut pair = Pair::default();
