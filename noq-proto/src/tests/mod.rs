@@ -5843,6 +5843,7 @@ fn handle_timeout_loss_time_fallthrough_to_expired_pto_fires_once() {
     let latency = Duration::from_millis(20);
     let idle_timeout = Duration::from_secs(10_000);
     let mut transport_cfg = TransportConfig::default();
+    transport_cfg.deterministic_packet_numbers(true);
     transport_cfg.initial_rtt(latency * 2);
     transport_cfg.max_idle_timeout(Some(idle_timeout.try_into().unwrap()));
 
