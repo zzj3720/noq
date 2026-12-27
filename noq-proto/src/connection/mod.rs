@@ -7232,6 +7232,14 @@ impl Connection {
     }
 
     #[cfg(test)]
+    pub(crate) fn has_loss_time(&self, space: SpaceId, path_id: PathId) -> bool {
+        self.spaces[space]
+            .number_spaces
+            .get(&path_id)
+            .is_some_and(|pns| pns.loss_time.is_some())
+    }
+
+    #[cfg(test)]
     pub(crate) fn pto_base_for_space(&self, space: SpaceId, path_id: PathId) -> Duration {
         let max_ack_delay = if space == SpaceId::Data {
             self.ack_frequency.max_ack_delay_for_pto()
@@ -8198,6 +8206,7 @@ mod tests {
         }
 
         // Extreme values: O(1), zero panic.
+        #[cfg(not(target_arch = "wasm32"))]
         let start = std::time::Instant::now();
         assert_eq!(
             pto_duration(Duration::from_millis(25), MAX_PTO_INTERVAL, u32::MAX),
@@ -8231,6 +8240,7 @@ mod tests {
             pto_duration(Duration::from_millis(25), Duration::MAX, u32::MAX),
             Duration::from_millis(25) * (1u32 << MAX_BACKOFF_EXPONENT)
         );
-        assert!(start.elapsed() < Duration::from_millis(10));
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

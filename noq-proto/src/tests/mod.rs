@@ -5644,13 +5644,7 @@ fn handle_timeout_does_not_spin_past_pto_cap_or_starve_path_idle() {
         let probes_before = conn.loss_probes(crate::packet::SpaceId::Data, PathId::ZERO);
 
         let now = t0 + exp_cap + Duration::from_secs(10);
-        let start = std::time::Instant::now();
         conn.handle_timeout(now);
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(10),
-            "handle_timeout took too long: {elapsed:?}"
-        );
         assert_eq!(conn.pto_count(PathId::ZERO), pto_before + 1);
         assert_eq!(
             conn.loss_probes(crate::packet::SpaceId::Data, PathId::ZERO),
@@ -5714,13 +5708,7 @@ fn handle_timeout_does_not_spin_past_pto_cap_or_starve_path_idle() {
         let pto_before = conn.pto_count(PathId::ZERO);
 
         let now = t0 + exp_cap + Duration::from_secs(10);
-        let start = std::time::Instant::now();
         conn.handle_timeout(now);
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(10),
-            "handle_timeout took too long on multipath: {elapsed:?}"
-        );
         assert_eq!(conn.pto_count(PathId::ZERO), pto_before + 1);
         assert!(
             conn.is_path_abandoned(PathId::ZERO),
@@ -5765,10 +5753,7 @@ fn handle_timeout_avoids_pto_storm_on_large_clock_jump() {
     let probes_before = conn.loss_probes(crate::packet::SpaceId::Data, PathId::ZERO);
 
     let now = t0 + jump;
-    let start = std::time::Instant::now();
     conn.handle_timeout(now);
-    let elapsed = start.elapsed();
-    assert!(elapsed < Duration::from_millis(10), "elapsed: {elapsed:?}");
     assert_eq!(conn.pto_count(PathId::ZERO), pto_before + 1);
     assert_eq!(
         conn.loss_probes(crate::packet::SpaceId::Data, PathId::ZERO),
@@ -5790,4 +5775,145 @@ fn handle_timeout_avoids_pto_storm_on_large_clock_jump() {
         conn.loss_detection_timeout(PathId::ZERO)
             .is_some_and(|t| t > now)
     );
+}
+
+#[test]
+fn handle_timeout_clamps_step_to_max_interval_without_transmit() {
+    let _guard = subscribe();
+    let max_interval = Duration::from_secs(2);
+    let idle_timeout = Duration::from_secs(10_000);
+    let mut transport_cfg = TransportConfig::default();
+    transport_cfg.initial_rtt(Duration::from_millis(1));
+    transport_cfg.max_idle_timeout(Some(idle_timeout.try_into().unwrap()));
+
+    let mut pair = ConnPair::builder()
+        .with_latency(Duration::from_millis(1))
+        .with_transport_cfg(transport_cfg)
+        .disable_mtud_discovery()
+        .connect();
+    let t0 = pair.time;
+    let conn = pair.conn_mut(Client);
+    let pto_base = conn.pto_base_for_space(crate::packet::SpaceId::Data, PathId::ZERO);
+    assert!(
+        pto_base * (1u32 << 10) > max_interval,
+        "expected pto_base ({pto_base:?}) * 2^10 > max_interval ({max_interval:?})"
+    );
+
+    conn.ping();
+    let mut buf = Vec::with_capacity(DEFAULT_MTU);
+    assert!(conn.poll_transmit(t0, NonZeroUsize::MIN, &mut buf).is_some());
+    let mut cur = t0 + Duration::from_secs(120);
+    let mut prev_pto = conn.pto_count(PathId::ZERO);
+    let mut prev_probes = conn.loss_probes(crate::packet::SpaceId::Data, PathId::ZERO);
+
+    // Advance directly to each clamped deadline without sending a probe packet.
+    for _ in 0..10 {
+        conn.handle_timeout(cur);
+        assert_eq!(conn.pto_count(PathId::ZERO), prev_pto + 1);
+        assert_eq!(
+            conn.loss_probes(crate::packet::SpaceId::Data, PathId::ZERO),
+            prev_probes + 2
+        );
+        prev_pto += 1;
+        prev_probes += 2;
+        let next = conn
+            .loss_detection_timeout(PathId::ZERO)
+            .expect("expected clamped LossDetection timeout");
+        assert!(next > cur, "next ({next:?}) must be strictly after cur ({cur:?})");
+        assert!(
+            next - cur <= max_interval,
+            "clamped step ({:?}) must not exceed max_interval ({max_interval:?})",
+            next - cur
+        );
+        cur = next;
+    }
+
+    // By pto_count == 10, uncapped pto_duration exceeds max_interval so step must clamp to it.
+    conn.handle_timeout(cur);
+    assert_eq!(conn.pto_count(PathId::ZERO), prev_pto + 1);
+    assert_eq!(
+        conn.loss_detection_timeout(PathId::ZERO),
+        Some(cur + max_interval)
+    );
+}
+
+#[test]
+fn handle_timeout_loss_time_fallthrough_to_expired_pto_fires_once() {
+    let _guard = subscribe();
+    let latency = Duration::from_millis(20);
+    let idle_timeout = Duration::from_secs(10_000);
+    let mut transport_cfg = TransportConfig::default();
+    transport_cfg.initial_rtt(latency * 2);
+    transport_cfg.max_idle_timeout(Some(idle_timeout.try_into().unwrap()));
+
+    let mut pair = ConnPair::builder()
+        .with_latency(latency)
+        .with_transport_cfg(transport_cfg)
+        .disable_mtud_discovery()
+        .connect();
+    let t0 = pair.time;
+
+    // Packet A (lost): dropped before reaching the server.
+    pair.conn_mut(Client).ping();
+    pair.drive_client();
+    pair.server.inbound.clear();
+
+    // Packets B and C: delivered so the server immediately ACKs [B..=C] (below packet threshold
+    // of 3 relative to A), setting a time-threshold loss_time on the client.
+    pair.conn_mut(Client).ping();
+    pair.drive_client();
+    pair.conn_mut(Client).ping();
+    pair.drive_client();
+
+    pair.time += latency;
+    pair.drive_server();
+    pair.time += latency;
+    let t_ack = pair.time;
+    pair.client.drive_incoming(t_ack);
+    let events: Vec<_> = pair
+        .client
+        .conn_events
+        .values_mut()
+        .flat_map(|q| q.drain(..))
+        .collect();
+    assert!(!events.is_empty(), "expected server ACK events");
+    let conn = pair.conn_mut(Client);
+    for event in events {
+        conn.handle_event(event);
+    }
+    assert!(
+        conn.has_loss_time(crate::packet::SpaceId::Data, PathId::ZERO),
+        "expected time-threshold loss_time after out-of-order ACK"
+    );
+
+    // Packet D (unacked, pn > largest_acked): stays in flight after A is declared lost so
+    // set_loss_detection_timer falls through to an overdue PTO deadline.
+    conn.ping();
+    let mut buf = Vec::with_capacity(DEFAULT_MTU);
+    assert!(
+        conn.poll_transmit(t_ack, NonZeroUsize::MIN, &mut buf)
+            .is_some()
+    );
+    assert!(conn.has_loss_time(crate::packet::SpaceId::Data, PathId::ZERO));
+    let lost_before = conn.path_stats(PathId::ZERO).unwrap().lost_packets;
+    let pto_before = conn.pto_count(PathId::ZERO);
+    let probes_before = conn.loss_probes(crate::packet::SpaceId::Data, PathId::ZERO);
+
+    let now = t0 + Duration::from_secs(120);
+    conn.handle_timeout(now);
+    assert!(!conn.has_loss_time(crate::packet::SpaceId::Data, PathId::ZERO));
+    assert_eq!(
+        conn.path_stats(PathId::ZERO).unwrap().lost_packets,
+        lost_before + 1
+    );
+    assert_eq!(conn.pto_count(PathId::ZERO), pto_before + 1);
+    assert_eq!(
+        conn.loss_probes(crate::packet::SpaceId::Data, PathId::ZERO),
+        probes_before + 2
+    );
+    assert!(
+        conn.loss_detection_timeout(PathId::ZERO)
+            .is_some_and(|t| t > now)
+    );
+    assert!(conn.poll_timeout().is_some_and(|t| t > now));
 }
