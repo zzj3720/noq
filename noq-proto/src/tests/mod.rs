@@ -30,8 +30,9 @@ use crate::{
     AckFrequencyConfig, ApplicationClose, ClientConfig, Connection, ConnectionClose,
     ConnectionError, ConnectionEvent, ConnectionHandle, DEFAULT_SUPPORTED_VERSIONS, Datagram,
     DatagramEvent, Dir, Duration, EcnCodepoint, Endpoint, EndpointConfig, Event, FinishError,
-    FourTuple, HashedConnectionIdGenerator, Instant, MIN_INITIAL_SIZE, PathEvent, PathId,
-    PathStatus, ReadError, ReadableError, RecvStream, SendDatagramError, ServerConfig,
+    FourTuple, HashedConnectionIdGenerator, Instant, MIN_INITIAL_SIZE, NetworkChangeHint,
+    PathEvent, PathId, PathStatus, ReadError, ReadableError, RecvStream, SendDatagramError,
+    ServerConfig,
     Side::*,
     StreamEvent, Transmit, TransportConfig, TransportErrorCode, VarInt, WriteError,
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
@@ -6032,4 +6033,254 @@ fn handle_timeout_loss_time_fallthrough_to_expired_pto_fires_once() {
             .is_some_and(|t| t > now)
     );
     assert!(conn.poll_timeout().is_some_and(|t| t > now));
+}
+
+/// Says that a way out works again ([`NetworkChangeHint::handshake_only`]), as iroh does once a relay reconnected.
+#[derive(Debug)]
+struct HandshakeOnly;
+
+impl NetworkChangeHint for HandshakeOnly {
+    fn is_path_recoverable(&self, _path_id: PathId, _network_path: FourTuple) -> bool {
+        panic!("no path is asked about")
+    }
+
+    fn handshake_only(&self) -> bool {
+        true
+    }
+}
+
+/// Drives the client alone for 150 ms and loses all it sends, which is long enough for the pacer to let every probe
+/// out that a fired PTO asked for.
+fn lose_paced(pair: &mut Pair) {
+    for _ in 0..4 {
+        pair.drive_client();
+        pair.time += Duration::from_millis(50);
+    }
+    pair.server.inbound.clear();
+}
+
+/// Loses all the client sends for `ptos` probe timeouts. Its next probe is some way off then.
+fn lose_client_flight(pair: &mut Pair, client_ch: ConnectionHandle, ptos: u32) {
+    lose_paced(pair);
+    for _ in 0..ptos {
+        let due = pair
+            .client_conn_mut(client_ch)
+            .loss_detection_timeout(PathId::ZERO)
+            .expect("a probe is due");
+        pair.time = pair.time.max(due);
+        lose_paced(pair);
+    }
+    let now = pair.time;
+    let conn = pair.client_conn_mut(client_ch);
+    assert_eq!(conn.pto_count(PathId::ZERO), ptos);
+    let next = conn
+        .loss_detection_timeout(PathId::ZERO)
+        .expect("a probe is due some time");
+    assert!(
+        next > now + Duration::from_millis(500),
+        "the backed off probe should be far off, is in {:?}",
+        next - now
+    );
+}
+
+fn say_handshake_only(pair: &mut Pair, client_ch: ConnectionHandle) {
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .handle_network_change(Some(&HandshakeOnly), now);
+}
+
+/// A lost Initial goes out again as soon as the way out is back, not once its backed off PTO is due.
+#[test]
+fn handshake_only_resends_lost_initial_at_once() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let client_ch = pair.begin_connect(client_config());
+    lose_client_flight(&mut pair, client_ch, 3);
+    let back_at = pair.time;
+
+    // Without being told, nothing is sent.
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), 0);
+
+    say_handshake_only(&mut pair, client_ch);
+    assert_eq!(pair.client_conn_mut(client_ch).pto_count(PathId::ZERO), 0);
+    pair.drive_client();
+    assert!(!pair.server.inbound.is_empty(), "no probe with the Initial");
+    assert_eq!(pair.server.inbound[0].packet.len(), 1200);
+
+    // The links have no latency, so the handshake is through without the clock moving on.
+    pair.drive_server();
+    pair.drive_client();
+    assert_eq!(pair.time, back_at);
+    assert!(!pair.client_conn_mut(client_ch).is_handshaking());
+    pair.drive();
+    pair.server.assert_accept();
+}
+
+/// Several ways back at once cost what one PTO does, and ones in quick succession no more than the pacer lets out.
+#[test]
+fn handshake_only_does_not_burst() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let client_ch = pair.begin_connect(client_config());
+    lose_client_flight(&mut pair, client_ch, 3);
+
+    for _ in 0..20 {
+        say_handshake_only(&mut pair, client_ch);
+    }
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .loss_probes(crate::packet::SpaceId::Initial, PathId::ZERO),
+        2
+    );
+    pair.drive_client();
+    assert!((1..=2).contains(&pair.server.inbound.len()));
+    pair.server.inbound.clear();
+
+    // A hundred of them within 100 ms.
+    let mut sent = 0;
+    for _ in 0..100 {
+        pair.time += Duration::from_millis(1);
+        say_handshake_only(&mut pair, client_ch);
+        pair.drive_client();
+        sent += pair.server.inbound.len();
+        pair.server.inbound.clear();
+    }
+    assert!((1..=5).contains(&sent), "{sent} datagrams");
+
+    pair.time += Duration::from_millis(50);
+    say_handshake_only(&mut pair, client_ch);
+    pair.drive_client();
+    assert!((1..=2).contains(&pair.server.inbound.len()));
+
+    // The backoff starts anew from the last of them, it does not fire at once.
+    let now = pair.time;
+    let conn = pair.client_conn_mut(client_ch);
+    let base = conn.pto_base_for_space(crate::packet::SpaceId::Initial, PathId::ZERO);
+    assert_eq!(conn.loss_detection_timeout(PathId::ZERO), Some(now + base));
+}
+
+/// The client is connected as soon as it sent its Finished: one lost with the way out is the handshake's too, and goes
+/// out again the same, in whole though it went out in two packets.
+#[test]
+fn handshake_only_resends_lost_finished_at_once() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let client_ch = pair.begin_connect(client_config());
+    // (a round trip long enough for the backed off probe to be far off)
+    let latency = Duration::from_millis(50);
+    pair.routes.as_basic_mut().latency = latency;
+    pair.drive_client();
+    pair.time += latency;
+    pair.drive_server();
+    pair.time += latency;
+    lose_client_flight(&mut pair, client_ch, 3);
+    assert!(!pair.client_conn_mut(client_ch).is_handshaking());
+    let handshake = crate::packet::SpaceId::Handshake;
+    assert!(pair.client_conn_mut(client_ch).has_space_keys(handshake));
+
+    say_handshake_only(&mut pair, client_ch);
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .loss_probes(handshake, PathId::ZERO),
+        2
+    );
+    pair.drive_client();
+    assert!(!pair.server.inbound.is_empty());
+
+    // One round trip (and what the pacer adds) later the server has confirmed the handshake.
+    let told_at = pair.time;
+    while pair.client_conn_mut(client_ch).has_space_keys(handshake) {
+        assert!(pair.step() || pair.advance_time());
+    }
+    let took = pair.time - told_at;
+    assert!(took <= Duration::from_millis(200), "took {took:?}");
+}
+
+/// A connection past its handshake is not touched at all, unlike by an ordinary network change.
+#[test]
+fn handshake_only_leaves_established_connection_alone() {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    pair.drive();
+    while pair.poll(Client).is_some() {}
+    // Data in flight and lost, so that there is a backoff to leave alone.
+    let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, stream).write(b"lost").unwrap();
+    for _ in 0..3 {
+        pair.drive_client();
+        pair.server.inbound.clear();
+        assert!(pair.advance_time());
+    }
+    pair.drive_client();
+    pair.server.inbound.clear();
+
+    #[derive(Debug, PartialEq)]
+    struct Seen {
+        paths: Vec<PathId>,
+        network_path: String,
+        cid_seq: u64,
+        pto_count: u32,
+        probe_at: Option<Instant>,
+        idle_at: Option<Instant>,
+        rtt: Option<Duration>,
+        window: Option<u64>,
+        probes: u32,
+        sent: u64,
+        pings: u64,
+    }
+    let seen = |pair: &mut ConnPair| Seen {
+        paths: pair.paths(Client),
+        network_path: format!("{:?}", pair.network_path(Client, PathId::ZERO)),
+        cid_seq: pair.conn(Client).active_remote_cid_seq(),
+        pto_count: pair.conn(Client).pto_count(PathId::ZERO),
+        probe_at: pair.conn(Client).loss_detection_timeout(PathId::ZERO),
+        idle_at: pair.conn(Client).path_idle_timeout(PathId::ZERO),
+        rtt: pair.rtt(Client, PathId::ZERO),
+        window: pair
+            .congestion_state(Client, PathId::ZERO)
+            .map(|cc| cc.window()),
+        probes: pair
+            .conn(Client)
+            .loss_probes(crate::packet::SpaceId::Data, PathId::ZERO),
+        sent: pair.stats(Client).udp_tx.datagrams,
+        pings: pair.stats(Client).frame_tx.ping,
+    };
+    let before = seen(&mut pair);
+    assert_eq!(before.pto_count, 3);
+
+    pair.handle_network_change(Client, Some(&HandshakeOnly));
+    pair.drive_client();
+    assert_eq!(seen(&mut pair), before);
+    assert!(pair.server.inbound.is_empty());
+
+    // An ordinary change does touch it: that is why it is not used for this.
+    #[derive(Debug)]
+    struct Recoverable;
+    impl NetworkChangeHint for Recoverable {
+        fn is_path_recoverable(&self, _path_id: PathId, _network_path: FourTuple) -> bool {
+            true
+        }
+    }
+    pair.handle_network_change(Client, Some(&Recoverable));
+    assert_eq!(pair.conn(Client).pto_count(PathId::ZERO), 0);
+    assert!(pair.conn(Client).active_remote_cid_seq() > before.cid_seq);
+}
+
+/// Nothing is sent for a connection given up.
+#[test]
+fn handshake_only_leaves_closed_connection_alone() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let client_ch = pair.begin_connect(client_config());
+    lose_client_flight(&mut pair, client_ch, 1);
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), Bytes::new());
+    pair.drive_client();
+    pair.server.inbound.clear();
+
+    say_handshake_only(&mut pair, client_ch);
+    pair.drive_client();
+    assert!(pair.server.inbound.is_empty());
 }

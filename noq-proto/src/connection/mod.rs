@@ -6071,6 +6071,35 @@ impl Connection {
         );
     }
 
+    /// Sends again now what this side's handshake still waits an answer to, rather than once its backed-off PTO is due.
+    ///
+    /// For a way out that came back ([`NetworkChangeHint::handshake_only`]). The Initial and Handshake spaces are only
+    /// ever sent on path 0: other paths need the peer's transport parameters and 1-RTT keys to be opened. Both spaces
+    /// are gone once the handshake is confirmed, so nothing is done for a connection past it, and its paths, CIDs, RTT,
+    /// congestion window and PTO backoff are left alone.
+    ///
+    /// Asks for what one PTO sends in each space, two loss probes, however often it is called before the next transmit:
+    /// a flight may be in two packets, and a probe repeats only one of them. The PTO timer is armed again as a probe is
+    /// sent; until then the one already armed stands.
+    fn resend_handshake(&mut self) {
+        if self.state.is_closed() || self.abandoned_paths.contains(&PathId::ZERO) {
+            return;
+        }
+        let mut unanswered = false;
+        for space in [SpaceId::Initial, SpaceId::Handshake] {
+            if let Some(pns) = self.spaces[space].number_spaces.get_mut(&PathId::ZERO)
+                && pns.has_in_flight()
+            {
+                pns.loss_probes = pns.loss_probes.max(2);
+                unanswered = true;
+            }
+        }
+        if unanswered && let Some(path) = self.paths.get_mut(&PathId::ZERO) {
+            debug!("resending the unanswered handshake");
+            path.data.pto_count = 0;
+        }
+    }
+
     /// Handle a change in the local address, i.e. an active migration
     ///
     /// In the general (non-multipath) case, paths will perform a RFC9000 migration and be pinged
@@ -6088,6 +6117,10 @@ impl Connection {
     // NOTE: only clients are allowed to migrate, but generally dealing with RFC9000 migrations is
     // lacking <https://github.com/n0-computer/noq/issues/364>
     pub fn handle_network_change(&mut self, hint: Option<&dyn NetworkChangeHint>, now: Instant) {
+        if hint.is_some_and(|hint| hint.handshake_only()) {
+            self.resend_handshake();
+            return;
+        }
         debug!("network changed");
         if self.state.is_drained() {
             return;
@@ -7593,6 +7626,14 @@ pub trait NetworkChangeHint: fmt::Debug + 'static {
     ///
     /// Paths that are deemed recoverable will simply be sent a PING for a liveness check.
     fn is_path_recoverable(&self, path_id: PathId, network_path: FourTuple) -> bool;
+
+    /// The local network is as it was, but a way out that was dead works again (e.g. a relay reconnected).
+    ///
+    /// If this returns `true`, a connection sends again what its handshake has unanswered and nothing else happens:
+    /// [`Self::is_path_recoverable`] is not asked, and a connection past its handshake is not touched.
+    fn handshake_only(&self) -> bool {
+        false
+    }
 }
 
 /// Return value for [`Connection::poll_transmit_path_space`].
