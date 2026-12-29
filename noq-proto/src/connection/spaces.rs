@@ -96,6 +96,7 @@ impl PacketSpace {
     /// anti-amplification deadlock and we just make something up.
     pub(super) fn queue_tail_loss_probe(
         &mut self,
+        now: Instant,
         path_id: PathId,
         request_immediate_ack: bool,
         streams: &StreamsState,
@@ -118,7 +119,7 @@ impl PacketSpace {
             .values_mut()
             .flat_map(|s| s.sent_packets.values_mut())
         {
-            if !packet.retransmits.is_empty(streams) {
+            if packet.time_sent < now && !packet.retransmits.is_empty(streams) {
                 // Remove retransmitted data from the old packet so we don't end up retransmitting
                 // it *again* even if the copy we're sending now gets acknowledged.
                 self.pending |= mem::take(&mut packet.retransmits);

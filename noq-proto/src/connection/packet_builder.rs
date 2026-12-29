@@ -24,6 +24,7 @@ pub(super) struct PacketBuilder<'a, 'b> {
     pub(super) space: SpaceId,
     path: PathId,
     pub(super) partial_encode: PartialEncode,
+    payload_start: usize,
     pub(super) ack_eliciting: bool,
     pub(super) packet_number: u64,
     /// Is this packet allowed to be coalesced?
@@ -140,6 +141,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         if conn.peer_params.grease_quic_bit && conn.rng.random() {
             buffer.as_mut_slice()[partial_encode.start] ^= FIXED_BIT;
         }
+        let payload_start = buffer.len();
 
         let (sample_size, tag_len) = (header_crypto.sample_size(), packet_crypto.tag_len());
 
@@ -165,6 +167,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             space: space_id,
             path: path_id,
             partial_encode,
+            payload_start,
             packet_number,
             can_coalesce: header.can_coalesce(),
             min_size,
@@ -184,6 +187,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             space: SpaceId::Data,
             path: PathId::ZERO,
             partial_encode: PartialEncode::no_header(),
+            payload_start: 0,
             ack_eliciting: true,
             packet_number: 0,
             can_coalesce: true,
@@ -261,6 +265,10 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
 
     pub(super) fn sent_frames(&self) -> &SentFrames {
         &self.sent_frames
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.buf.len() == self.payload_start
     }
 
     pub(super) fn finish_and_track(
