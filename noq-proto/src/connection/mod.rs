@@ -1611,6 +1611,7 @@ impl Connection {
             // We want to send on this space, check congestion control if we can. But only
             // if we will need to start a new datagram. If we are coalescing into an already
             // started datagram we do not need to check congestion control again.
+            let prev_transmit = transmit.snapshot();
             if transmit.datagram_remaining_mut() == 0 {
                 let path_blocked =
                     self.path_congestion_check(space_id, path_id, transmit, &can_send, now);
@@ -1644,6 +1645,7 @@ impl Connection {
                     let request_immediate_ack =
                         space_id == SpaceId::Data && self.peer_supports_ack_frequency();
                     self.spaces[space_id].queue_tail_loss_probe(
+                        now,
                         path_id,
                         request_immediate_ack,
                         &self.streams,
@@ -1791,6 +1793,26 @@ impl Connection {
             }
 
             self.populate_packet(now, space_id, path_id, scheduling_info, &mut builder);
+            if builder.is_empty() {
+                // Nothing fit in the remaining space (for example, after GSO clipped
+                // `segment_size` to a small first datagram). Roll back the unpopulated
+                // packet header so we never emit empty PADDING-only datagrams, and end
+                // this GSO batch so pending frames can be sent at full MTU next time.
+                trace!(
+                    segment_size = builder.buf.segment_size(),
+                    "aborting empty packet in transmit loop"
+                );
+                drop(builder);
+                transmit.restore(prev_transmit);
+                return match last_packet_number {
+                    Some(pn) => PollPathSpaceStatus::Send {
+                        last_packet_number: pn,
+                    },
+                    None => PollPathSpaceStatus::NothingToSend {
+                        path_blocked: PathBlocked::No,
+                    },
+                };
+            }
 
             // ACK-only packets should only be sent when explicitly allowed. If we write them due to
             // any other reason, there is a bug which leads to one component announcing write
@@ -5512,10 +5534,13 @@ impl Connection {
                     }
                 }
                 Frame::ImmediateAck => {
-                    // This frame can only be sent in the Data space
-                    for pns in self.spaces[SpaceId::Data].iter_paths_mut() {
-                        pns.pending_acks.set_immediate_ack_required();
-                    }
+                    // This frame can only be sent in the Data space. Only the path that
+                    // received the IMMEDIATE_ACK needs an immediate ACK; fanning out across
+                    // every open path emits stale PATH_ACKs on idle backup/relay paths.
+                    self.spaces[SpaceId::Data]
+                        .for_path(path_id)
+                        .pending_acks
+                        .set_immediate_ack_required();
                 }
                 Frame::HandshakeDone => {
                     if self.side.is_server() {

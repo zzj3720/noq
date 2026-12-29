@@ -2690,3 +2690,169 @@ fn handshake_keys_dropped_after_path_zero_discarded() -> TestResult {
     assert!(!conn.has_keys(SpaceKind::Handshake));
     Ok(())
 }
+
+/// Receiving an `IMMEDIATE_ACK` frame on one path must only schedule
+/// an immediate ACK on the receiving path, not fan out stale `PATH_ACK`
+/// frames onto every other idle open path.
+#[test]
+fn immediate_ack_only_acks_receiving_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let server_addr = pair.routes.public_server_addr();
+    let backup = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+
+    // Ensure both paths are established and idle before probing PathId::ZERO.
+    let before_backup_acks = pair
+        .conn_mut(Server)
+        .path_stats(backup)
+        .expect("backup path stats")
+        .frame_tx
+        .path_acks;
+    let before_zero_acks = pair
+        .conn_mut(Server)
+        .path_stats(PathId::ZERO)
+        .expect("path 0 stats")
+        .frame_tx
+        .path_acks;
+
+    // Trigger a PTO on PathId::ZERO only: drop a single ping on path 0 so the
+    // client's PTO timer fires and emits IMMEDIATE_ACK on PathId::ZERO.
+    pair.conn_mut(Client).ping_path(PathId::ZERO)?;
+    pair.drive_client();
+    assert!(!pair.server.inbound.is_empty());
+    pair.server.inbound.clear();
+    pair.drive();
+
+    let after_zero_acks = pair
+        .conn_mut(Server)
+        .path_stats(PathId::ZERO)
+        .expect("path 0 stats")
+        .frame_tx
+        .path_acks;
+    let after_backup_acks = pair
+        .conn_mut(Server)
+        .path_stats(backup)
+        .expect("backup path stats")
+        .frame_tx
+        .path_acks;
+
+    assert!(
+        after_zero_acks > before_zero_acks,
+        "PathId::ZERO should be ACKed after PTO IMMEDIATE_ACK"
+    );
+    assert_eq!(
+        after_backup_acks, before_backup_acks,
+        "idle backup path must not emit a stale PATH_ACK on PathId::ZERO IMMEDIATE_ACK"
+    );
+    Ok(())
+}
+
+/// When the first datagram of a GSO batch is small (clipping `segment_size`)
+/// and a pending control frame does not fit in the clipped segment size,
+/// `poll_transmit` must end the GSO batch cleanly instead of emitting empty
+/// PADDING-only datagrams up to `max_datagrams`.
+#[test]
+fn gso_clipped_segment_no_empty_padding_packets() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let server_addr = pair.routes.public_server_addr();
+    for _ in 1..MAX_PATHS {
+        pair.open_path(
+            Client,
+            FourTuple::from_remote(server_addr),
+            PathStatus::Available,
+        )?;
+    }
+    pair.drive();
+
+    // Queue a PATHS_BLOCKED frame and drop it so PTO fires on PathId::ZERO.
+    pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )
+    .expect_err("expected PathError::MaxPathIdReached");
+    pair.drive_client();
+    pair.server.inbound.clear();
+
+    let before_tx = pair.stats(Client).udp_tx.datagrams;
+    let before_paths_blocked = pair.stats(Client).frame_tx.paths_blocked;
+
+    // Advance to PTO and transmit one client round (GSO max_datagrams = 10).
+    pair.drive();
+
+    let delta_tx = pair.stats(Client).udp_tx.datagrams - before_tx;
+    let delta_paths_blocked = pair.stats(Client).frame_tx.paths_blocked - before_paths_blocked;
+
+    assert_eq!(
+        delta_paths_blocked, 1,
+        "PTO should retransmit PATHS_BLOCKED once, not steal it into a 2nd probe"
+    );
+    assert!(
+        delta_tx <= 3,
+        "PTO with clipped GSO segment_size must not emit empty PADDING-only datagrams (got {delta_tx} datagrams)"
+    );
+    Ok(())
+}
+
+/// When PTO retransmits a tiny in-flight packet in probe #1 (clipping GSO
+/// `segment_size` to ~30 bytes) and a second, larger in-flight packet (e.g.
+/// a PATHS_BLOCKED frame) is queued for probe #2 and cannot fit in the clipped
+/// segment size, `poll_transmit` must abort the empty datagram and end the
+/// GSO batch rather than emitting empty PADDING-only datagrams up to
+/// `max_datagrams`.
+#[test]
+fn gso_clipped_segment_two_inflight_no_empty_padding() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let server_addr = pair.routes.public_server_addr();
+    for _ in 1..MAX_PATHS {
+        pair.open_path(
+            Client,
+            FourTuple::from_remote(server_addr),
+            PathStatus::Available,
+        )?;
+    }
+    pair.drive();
+
+    // In-flight packet #1 (t0): tiny PATHS_BLOCKED (30 bytes when retransmitted with IMMEDIATE_ACK).
+    pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )
+    .expect_err("expected PathError::MaxPathIdReached");
+    pair.drive_client();
+
+    // Advance 1ms and send a second PATHS_BLOCKED packet (t0 + 1ms, SIZE_BOUND = 9),
+    // which cannot fit in the 4 bytes of frame space left after probe #1 clips
+    // GSO `segment_size` to 30 bytes.
+    pair.time += Duration::from_millis(1);
+    pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )
+    .expect_err("expected PathError::MaxPathIdReached");
+    pair.drive_client();
+
+    // Drop both in-flight packets so PTO fires on PathId::ZERO with 2 distinct older packets.
+    pair.server.inbound.clear();
+
+    let before_tx = pair.stats(Client).udp_tx.datagrams;
+    pair.drive();
+    let delta_tx = pair.stats(Client).udp_tx.datagrams - before_tx;
+
+    // Probe #1 (PATHS_BLOCKED, clipped to 30B) + Probe #2 (IMMEDIATE_ACK) + next transmit (PATHS_BLOCKED)
+    // plus at most 1 ACK = <= 4 datagrams. Without the Bug A-2 fix, this sends 10+ datagrams (7-8 empty PADDING-only).
+    assert!(
+        delta_tx <= 5,
+        "clipped GSO batch with pending PATHS_BLOCKED frame must not emit empty PADDING-only datagrams (got {delta_tx} datagrams)"
+    );
+    Ok(())
+}

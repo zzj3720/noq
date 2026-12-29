@@ -167,6 +167,26 @@ impl<'a> TransmitBuf<'a> {
         self.segment_size
     }
 
+    pub(super) fn snapshot(&self) -> TransmitBufSnapshot {
+        TransmitBufSnapshot {
+            len: self.buf.len(),
+            datagram_start: self.datagram_start,
+            buf_capacity: self.buf_capacity,
+            num_datagrams: self.num_datagrams,
+            max_datagrams: self.max_datagrams,
+            segment_size: self.segment_size,
+        }
+    }
+
+    pub(super) fn restore(&mut self, snapshot: TransmitBufSnapshot) {
+        self.buf.truncate(snapshot.len);
+        self.datagram_start = snapshot.datagram_start;
+        self.buf_capacity = snapshot.buf_capacity;
+        self.num_datagrams = snapshot.num_datagrams;
+        self.max_datagrams = snapshot.max_datagrams;
+        self.segment_size = snapshot.segment_size;
+    }
+
     /// Returns the number of datagrams written into the buffer
     ///
     /// The last datagram is not necessarily finished yet.
@@ -233,4 +253,14 @@ impl BufLen for TransmitBuf<'_> {
     fn len(&self) -> usize {
         self.len()
     }
+}
+
+#[derive(Copy, Clone)]
+pub(super) struct TransmitBufSnapshot {
+    len: usize,
+    datagram_start: usize,
+    buf_capacity: usize,
+    num_datagrams: usize,
+    max_datagrams: NonZeroUsize,
+    segment_size: usize,
 }
